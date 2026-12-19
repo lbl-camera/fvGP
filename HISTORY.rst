@@ -5,6 +5,23 @@ History
 This changelog was restarted; for releases before the first entry below, see the
 git history and the release tags.
 
+Unreleased
+----------
+
+New features
+~~~~~~~~~~~~
+
+* **Fixed probes for the stochastic log-determinant.** ``args["random_logdet_fixed_probes"] = m``
+  uses the same m Hutchinson probes at every evaluation (common random numbers) instead of
+  drawing new ones until the error target is met. Most of the estimator's error is then
+  common to all evaluations and cancels in the likelihood differences MCMC decides on. On a
+  gp2Scale GP with 3000 points, two 1500-step chains with fresh probes at the default 1%
+  target accepted 6 and 23 proposals, none in the second half; with 10 fixed probes the chain
+  accepted 382, about as many as with the exact log-determinant (374), and found the same
+  posterior.
+  ``args["random_logdet_seed"]`` (default 0) selects the probes. The likelihood is then
+  deterministic, so ``log_likelihood_variance()`` returns None. Off by default.
+
 4.11.1 (2026-10-28)
 -------------------
 

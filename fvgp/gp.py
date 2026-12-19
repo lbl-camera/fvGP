@@ -388,6 +388,17 @@ class GP:
           as 1/t while its cost grows as t, so it trades accuracy against compute.
           The variance actually achieved is reported by
           :py:meth:`fvgp.gp_marginal_likelihood.GPmarginalLikelihood.log_likelihood_variance`.
+        - "random_logdet_fixed_probes" : int; default = None — use this many probes, the same
+          ones at every evaluation, instead of drawing new ones until the error target is met
+          (the error targets and the min/max above are then ignored). Most of the estimator's
+          error is then common to all evaluations and cancels in likelihood differences, which
+          is what MCMC decides on: recommended for ``train(method='mcmc')`` in the sparse
+          modes, where fresh probes can make the acceptance test mostly noise. The error of a
+          single likelihood value is no smaller, and the bias of too few Lanczos steps does not
+          cancel: raise "random_logdet_lanczos_degree" if K+V is ill-conditioned. On GPUs, one
+          device is used.
+        - "random_logdet_seed" : int; default = 0 — selects the fixed probes. Repeating a run
+          with another seed shows how much they matter.
 
         Sparse iterative solver tolerances and iteration limits:
 
