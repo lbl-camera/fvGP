@@ -2446,6 +2446,113 @@ def test_random_logdet_stops_at_its_target_for_a_negative_logdet():
     assert abs(estimate - exact) < 6.0, (estimate, exact)
 
 
+def test_fixed_probes_give_one_value_at_any_thread_count(monkeypatch):
+    """With random_logdet_fixed_probes every call uses the same probes, whatever the number of
+    threads. A seed alone does not achieve that: imate's threads each have their own stream."""
+    import fvgp.gp_lin_alg as la
+    from fvgp.gp_lin_alg import calculate_random_logdet
+    pytest.importorskip("imate")   # also loads its OpenMP, before OMP_NUM_THREADS changes below
+
+    n = 400
+    A = sparse.random(n, n, density=0.02, random_state=0)
+    KV = ((A + A.T) * 0.5 + sparse.identity(n) * 5.0).tocsr()
+    args = {"random_logdet_fixed_probes": 12}
+    values = []
+    for threads in ("1", "3", "16", ""):
+        monkeypatch.setenv("OMP_NUM_THREADS", threads)
+        info = {}
+        values.append(calculate_random_logdet(KV, "cpu", args=args, info_out=info))
+        assert info["num_samples_used"] == 12
+        assert info["variance"] > 0.0 and info["absolute_error"] > 0.0
+    assert len(set(values)) == 1, values
+    assert abs(values[0] - np.linalg.slogdet(KV.toarray())[1]) < 5.0 * np.sqrt(info["variance"])
+
+    # imate sorts unsorted indices in place, which the threads must not do at the same time:
+    # every call has to get a matrix that is sorted already
+    order = np.concatenate([np.arange(KV.indptr[i], KV.indptr[i + 1])[::-1] for i in range(n)])
+    unsorted = sparse.csr_matrix((KV.data[order], KV.indices[order], KV.indptr), shape=KV.shape)
+    assert not unsorted.has_sorted_indices
+    imate_logdet, was_sorted = la._import_imate_logdet(), []
+
+    def spy(matrix, **options):
+        was_sorted.append(bool(matrix.has_sorted_indices))
+        return imate_logdet(matrix, **options)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(la, "_import_imate_logdet", lambda: spy)
+        assert calculate_random_logdet(unsorted, "cpu", args=args) == values[0]
+    assert was_sorted == [True] * 12
+
+    # another seed means other probes; a single probe cannot estimate its own error
+    assert calculate_random_logdet(KV, "cpu", args={**args, "random_logdet_seed": 1}) != values[0]
+    info = {}
+    calculate_random_logdet(KV, "cpu", args={"random_logdet_fixed_probes": 1}, info_out=info)
+    assert info["variance"] is None and info["absolute_error"] == np.inf
+    for wrong in (0, -3, 2.5, True):
+        with pytest.raises(ValueError, match="random_logdet_fixed_probes"):
+            calculate_random_logdet(KV, "cpu", args={"random_logdet_fixed_probes": wrong})
+
+
+def test_fixed_probes_cancel_in_likelihood_differences():
+    """MCMC decides on likelihood differences between close hyperparameters. The error of fixed
+    probes is mostly common to both values and cancels; that of fresh probes does not."""
+    from fvgp.gp_lin_alg import calculate_random_logdet
+    pytest.importorskip("imate")
+
+    x = np.random.default_rng(0).random((600, 2))
+    r = np.linalg.norm(x[:, None] - x[None], axis=2)
+
+    def KV(length):
+        s = np.minimum(r / length, 1.0)
+        return sparse.csr_matrix((1.0 - s)**4 * (4.0 * s + 1.0) + 0.1 * np.eye(len(x)))
+
+    lengths = np.linspace(0.19, 0.21, 9)
+    exact = np.array([np.linalg.slogdet(KV(length).toarray())[1] for length in lengths])
+
+    def rms_error_of_differences(args):
+        estimate = np.array([calculate_random_logdet(KV(length), "cpu", args=args) for length in lengths])
+        return np.sqrt(np.mean((np.diff(estimate) - np.diff(exact))**2))
+
+    fresh = rms_error_of_differences({"random_logdet_min_num_samples": 10, "random_logdet_max_num_samples": 10})
+    fixed = rms_error_of_differences({"random_logdet_fixed_probes": 10})
+    assert fixed < 0.2 * fresh, (fixed, fresh)
+
+
+def test_fixed_probes_run_on_one_gpu(monkeypatch):
+    """Each GPU draws its own random stream in imate, so fixed probes must use a single one."""
+    import fvgp.gp_lin_alg as la
+    calls = []
+
+    def fake_logdet(KV, **options):
+        calls.append(options)
+        return 2.0, {"convergence": {"num_samples_used": 3, "samples": np.array([1.0, 2.0, 3.0])},
+                     "error": {"absolute_error": 1.0, "relative_error": 0.5}}
+
+    monkeypatch.setattr(la, "_imate_gpu_enabled", lambda: True)
+    monkeypatch.setattr(la, "_import_imate_logdet", lambda: fake_logdet)
+    KV = sparse.identity(5, format="csr")
+    for _ in range(2):
+        assert la.calculate_random_logdet(KV, "gpu", args={"random_logdet_fixed_probes": 3}) == 2.0
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert calls[0]["gpu"] and calls[0]["num_gpu_devices"] == 1 and calls[0]["seed"] >= 0
+    assert calls[0]["min_num_samples"] == calls[0]["max_num_samples"] == 3
+
+
+def test_fixed_probes_make_the_likelihood_deterministic(client):
+    """Repeated evaluations agree, so no estimator noise is reported to method='bo' or to the
+    check that rejects a worse training result; the error itself stays available."""
+    np.random.seed(0)
+    xd = np.random.rand(250, 1)
+    yd = np.sin(np.linalg.norm(xd, axis=1) * 5.0)
+    init = np.array([1., 0.01])
+    gp = GP(xd, yd, init, gp2Scale=True, gp2Scale_batch_size=100, dask_client=client,
+            linalg_mode="sparseCG", args={"random_logdet_fixed_probes": 10})
+    vals = [gp.log_likelihood(hyperparameters=init) for _ in range(3)]
+    assert np.ptp(vals) <= 1e-9 * abs(vals[0]), vals
+    assert gp.marginal_likelihood.log_likelihood_variance() is None
+    assert gp.kv.last_logdet_info["variance"] > 0.0
+
+
 def test_log_likelihood_variance_exact_vs_stochastic(client):
     """The likelihood must report noise only when it actually has any."""
     np.random.seed(0)

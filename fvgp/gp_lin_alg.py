@@ -10,9 +10,11 @@ with ILU, incomplete Cholesky, block Jacobi, additive Schwarz, and AMG
 backends, along with a block conjugate-gradient solver for multi-RHS systems.
 """
 import importlib
+import os
 import time
 import warnings
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from loguru import logger
@@ -1400,6 +1402,52 @@ def _import_imate_logdet():
     return imate_logdet
 
 
+def _openmp_threads():
+    """The thread count imate uses by default: ``OMP_NUM_THREADS``, or one per CPU."""
+    setting = os.environ.get("OMP_NUM_THREADS", "").split(",")[0].strip()
+    return max(1, int(setting)) if setting.isdigit() else os.cpu_count() or 1
+
+
+def _fixed_probe_logdet(imate_logdet, KV, num_probes, seed, lanczos_degree, gpu):
+    """Stochastic Lanczos quadrature with the same ``num_probes`` probes at every call.
+
+    A seed alone does not fix imate's probes: each of its CPU threads, and each GPU, draws
+    from its own random stream, and which of them runs which probe depends on timing. On the
+    CPU every probe is therefore a separate single-threaded call with its own seed, run in a
+    thread pool: the same value for any number of threads, and as fast as imate's own
+    threading (with an imate that releases the GIL, such as 0.29.11; with one that does not,
+    such as 0.25.2, the probes run one by one). On a GPU, one device runs all probes in order.
+    imate's outlier removal is off: it could drop a probe for one K+V and keep it for the next.
+
+    Returns the estimate and its info, laid out like ``imate.logdet(..., return_info=True)``.
+    """
+    if isinstance(num_probes, bool) or int(num_probes) != num_probes or num_probes < 1:
+        raise ValueError(f"random_logdet_fixed_probes must be a number of probes >= 1, not {num_probes!r}")
+    num_probes = int(num_probes)
+    options = dict(method='slq', lanczos_degree=lanczos_degree, error_atol=0.0, error_rtol=0.0,
+                   outlier_significance_level=0.0, num_threads=1, gpu=gpu, plot=False,
+                   verbose=False, orthogonalize=0)
+    seeds = np.random.SeedSequence(seed).generate_state(num_probes).tolist()
+    if gpu:
+        return imate_logdet(KV, min_num_samples=num_probes, max_num_samples=num_probes,
+                            seed=seeds[0], num_gpu_devices=1, return_info=True, **options)
+
+    # imate sorts the indices in place, which several threads must not do at the same time
+    KV = KV.tocsr()
+    KV.sort_indices()
+
+    def one_probe(probe_seed):
+        return float(imate_logdet(KV, min_num_samples=1, max_num_samples=1, seed=probe_seed, **options))
+
+    with ThreadPoolExecutor(min(num_probes, _openmp_threads())) as pool:
+        samples = np.array(list(pool.map(one_probe, seeds)))
+    logdet = float(np.mean(samples))
+    # the 95% bound imate reports; one probe says nothing about its own error
+    error = 1.96 * float(np.std(samples, ddof=1)) / np.sqrt(num_probes) if num_probes > 1 else np.inf
+    return logdet, {"convergence": {"num_samples_used": num_probes, "samples": samples},
+                    "error": {"absolute_error": error, "relative_error": error / abs(logdet) if logdet else np.inf}}
+
+
 def calculate_random_logdet(KV, compute_device, args=None, info_out=None):
     """Estimate log|det KV| for a sparse matrix via stochastic Lanczos quadrature (imate).
 
@@ -1416,7 +1464,8 @@ def calculate_random_logdet(KV, compute_device, args=None, info_out=None):
         and the probe-count bounds
         ``random_logdet_min_num_samples`` / ``random_logdet_max_num_samples``. The probe
         count is the fidelity dial of this estimator: its noise falls as 1/sqrt(t) while
-        its cost grows as t.
+        its cost grows as t. ``random_logdet_fixed_probes`` replaces all of these by a fixed
+        number of probes that are the same at every call, selected by ``random_logdet_seed``.
     info_out : dict, optional
         If given, populated with ``variance`` (the variance of the returned estimate),
         ``num_samples_used``, ``absolute_error`` and ``relative_error``. This is how the
@@ -1454,6 +1503,7 @@ def calculate_random_logdet(KV, compute_device, args=None, info_out=None):
     # likelihood, varies too strongly across problems for one absolute target to fit them all.
     if error_atol is None and error_rtol is None: error_rtol = 0.01
     error_atol = 0.0 if error_atol is None else float(error_atol)
+    fixed_probes = args.get("random_logdet_fixed_probes", None)
 
     # A relative target is never passed to imate: it stops sampling once its error is below
     # max(error_atol, error_rtol * mean) -- the signed mean, not |mean| (imate <= 0.29.11,
@@ -1462,17 +1512,21 @@ def calculate_random_logdet(KV, compute_device, args=None, info_out=None):
     # short pilot run estimates |log det| instead and converts the relative target into an
     # absolute one. The pilot only sets the stopping threshold; the returned value comes
     # from the full run. Unnecessary when the probe count is fixed.
-    if error_rtol and max_num_samples > min_num_samples:
+    if error_rtol and max_num_samples > min_num_samples and fixed_probes is None:
         pilot = imate_logdet(KV, method='slq', min_num_samples=min_num_samples,
                              max_num_samples=min_num_samples, lanczos_degree=lanczos_degree,
                              gpu=gpu, plot=False, verbose=False, orthogonalize=0)
         error_atol = max(error_atol, float(error_rtol) * abs(float(pilot)))
 
-    logdet, info_slq = imate_logdet(KV, method='slq', min_num_samples=min_num_samples,
-                                    max_num_samples=max_num_samples,
-                                    lanczos_degree=lanczos_degree, error_atol=error_atol,
-                                    error_rtol=0.0, gpu=gpu,
-                                    return_info=True, plot=False, verbose=verbose, orthogonalize=0)
+    if fixed_probes is not None:
+        logdet, info_slq = _fixed_probe_logdet(imate_logdet, KV, fixed_probes, args.get("random_logdet_seed", 0),
+                                               lanczos_degree, gpu)
+    else:
+        logdet, info_slq = imate_logdet(KV, method='slq', min_num_samples=min_num_samples,
+                                        max_num_samples=max_num_samples,
+                                        lanczos_degree=lanczos_degree, error_atol=error_atol,
+                                        error_rtol=0.0, gpu=gpu,
+                                        return_info=True, plot=False, verbose=verbose, orthogonalize=0)
     logger.debug("Stochastic Lanczos logdet() compute time: {} seconds", time.time() - st)
     if print_info: logger.debug(info_slq)
     assert np.isscalar(logdet), "stochastic logdet result must be scalar"

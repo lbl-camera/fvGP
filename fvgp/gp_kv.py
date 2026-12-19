@@ -699,7 +699,10 @@ class GPkv:
         """
         info = {}
         logdet = calculate_random_logdet(KV, self.compute_device, args=self.args, info_out=info)
-        self.last_logdet_variance = info.get("variance", None)
+        # With fixed probes the estimate is a deterministic function of K+V. Its error is still in
+        # last_logdet_info, but it does not vary between evaluations, so it is not their noise.
+        fixed_probes = self.args.get("random_logdet_fixed_probes") is not None
+        self.last_logdet_variance = None if fixed_probes else info.get("variance", None)
         self.last_logdet_info = info
         return logdet
 
